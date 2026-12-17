@@ -1,0 +1,77 @@
+name: Build TokenBar DMG
+
+on:
+  push:
+    branches:
+      - build/tokenbar-dmg
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Check out approved source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Run Python regression tests
+        env:
+          TZ: UTC
+        run: /usr/bin/python3 -m unittest -v test_meter.py
+
+      - name: Build Apple Silicon app
+        run: |
+          test "$(uname -m)" = arm64
+          /bin/zsh script/build_and_run.sh --build
+          test "$(lipo -archs TokenBar.app/Contents/MacOS/TokenBar)" = arm64
+          codesign --verify --deep --strict TokenBar.app
+
+      - name: Run Swift regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          app=TokenBar.app/Contents/MacOS/TokenBar
+          "$app" --test-refresh
+          "$app" --test-panel
+          testhome="$(mktemp -d)"
+          trap 'rm -rf "$testhome"' EXIT
+          mkdir -p "$testhome/.claude/projects/test"
+          /usr/bin/python3 - "$testhome/.claude/projects/test/session.jsonl" <<'PY'
+          import json, pathlib, sys, time
+          pathlib.Path(sys.argv[1]).write_text(json.dumps({
+              "timestamp": time.time(), "type": "assistant",
+              "message": {"id": "fixture", "usage": {"input_tokens": 12}}
+          }) + "\n")
+          PY
+          HOME="$testhome" /usr/bin/python3 -I meter.py --7 --charts | "$app" --test-charts
+
+      - name: Package and verify disk image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dmg-stage dist
+          ditto TokenBar.app dmg-stage/TokenBar.app
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname TokenBar -srcfolder dmg-stage -ov -format UDZO dist/TokenBar-arm64.dmg
+          hdiutil verify dist/TokenBar-arm64.dmg
+          mountdir="$(mktemp -d)"
+          trap 'hdiutil detach "$mountdir" >/dev/null 2>&1 || true; rmdir "$mountdir" 2>/dev/null || true' EXIT
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountdir" dist/TokenBar-arm64.dmg
+          codesign --verify --deep --strict "$mountdir/TokenBar.app"
+          test "$(lipo -archs "$mountdir/TokenBar.app/Contents/MacOS/TokenBar")" = arm64
+          hdiutil detach "$mountdir"
+          rmdir "$mountdir"
+          trap - EXIT
+          shasum -a 256 dist/TokenBar-arm64.dmg | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified DMG
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/TokenBar-arm64.dmg
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
