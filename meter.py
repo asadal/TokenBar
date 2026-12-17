@@ -22,10 +22,10 @@ snapshot = []
 series = [[None]*days for _ in providers]
 def local(i):
     root = home / roots[i]
+    series[i] = [None]*days
     if not root.is_dir(): return '기록 폴더 없음'
     seen = {}
     times = {}
-    series[i] = [None]*days
     incomplete = False
     for path in root.rglob('session-*.json*' if i==2 else '*.jsonl'):
         try:
@@ -145,23 +145,62 @@ def quota(i):
                 rows.extend(format_limits(item))
         return rows or ['한도 확인 필요']
     except Exception: return ['조회 실패 · 로그인 확인']
-if __name__=='__main__':
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        jobs=[pool.submit(quota,i) for i in range(3)] if '--online' in sys.argv else []
-        counts=[local(i) for i in range(3)]
-        limits=[j.result() for j in jobs] if jobs else [['실시간 조회 꺼짐'] for _ in providers]
-        if snapshot and not any('남음' in row for row in limits[0]):
-            ts,limit=snapshot
+def limits_with_snapshot(jobs, cached_snapshot):
+    limits = [j.result() for j in jobs] if jobs else [['실시간 조회 꺼짐'] for _ in providers]
+    if cached_snapshot and not any('남음' in row for row in limits[0]):
+        ts,limit=cached_snapshot
+        current=time.time()
+        if current-3600 <= ts <= current:
             for k in ['primary','secondary']:
                 w=limit.get(k) or {}
                 reset=w.get('resets_at') or 0
-                if reset>time.time() and w.get('used_percent') is not None:
+                if reset>current and w.get('used_percent') is not None:
                     label={300:'5시간',10080:'주간'}.get(w.get('window_minutes'),k)
                     limits[0].append('%s 기록 · %s %.1f%% 남음 · %s 재설정'%(
                         time.strftime('%H:%M',time.localtime(ts)),label,max(0,100-w['used_percent']),
                         time.strftime('%m/%d %H:%M',time.localtime(reset))))
-        if '--charts' in sys.argv:
-            result=[dict(count=counts[i],daily=series[i],limits=limits[i]) for i in range(3)]
+    return limits
+
+def submit_quotas(pool):
+    return [pool.submit(quota,i) for i in range(len(providers))]
+
+def main():
+    quota_only = '--quota-only' in sys.argv
+    local_snapshot = '--local-snapshot' in sys.argv
+    snapshot_stdin = '--snapshot-stdin' in sys.argv
+    online = '--online' in sys.argv
+    if (local_snapshot and (online or quota_only)) or (snapshot_stdin and not quota_only):
+        raise SystemExit('Invalid combination of meter modes')
+
+    if quota_only:
+        # No local() calls or log traversal in this mode. The optional input is
+        # the JSON emitted by --local-snapshot in the same refresh.
+        cached = json.load(sys.stdin).get('codex_snapshot') if snapshot_stdin else None
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            result = limits_with_snapshot(submit_quotas(pool),cached)
+    else:
+        # The original combined CLI still runs online lookups alongside local
+        # aggregation. The app instead uses separate local and quota modes.
+        snapshot.clear()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            jobs = submit_quotas(pool) if online else []
+            counts = [local(i) for i in range(len(providers))]
+            limits = limits_with_snapshot(jobs,snapshot)
+        samples = [dict(count=counts[i],daily=series[i],limits=limits[i]) for i in range(len(providers))]
+        if local_snapshot:
+            # Carry only the Codex fallback data needed by the quota phase.
+            cached = None
+            if snapshot:
+                ts,limit=snapshot
+                cached = [ts,{k:{field:(limit.get(k) or {}).get(field)
+                    for field in ('resets_at','used_percent','window_minutes')}
+                    for k in ('primary','secondary')}]
+            result = dict(samples=samples,codex_snapshot=cached)
+        elif '--charts' in sys.argv:
+            result = samples
         else:
-            result=[[counts[i]]+limits[i] for i in range(3)]
-        print(json.dumps(result,ensure_ascii=False))
+            result = [[counts[i]]+limits[i] for i in range(len(providers))]
+    print(json.dumps(result,ensure_ascii=False))
+
+if __name__=='__main__':
+    main()

@@ -17,7 +17,7 @@ Codex, Claude Code, Gemini CLI가 이 Mac에서 쓴 토큰 양과 계정별 남�
   - Codex: 설치된 `codex app-server`에 로컬 JSON-RPC로 `account/rateLimits/read`를 요청합니다. 인증 파일은 직접 읽지 않습니다.
   - Claude / Gemini, 또는 Codex 조회 실패 시: [CodexBar](https://github.com/steipete/CodexBar) CLI(`codexbar usage`)를 사용합니다.
   - 둘 다 없으면 Codex 로그에 남은 최근 1시간 이내 한도 기록으로 대신합니다.
-- 5분마다 자동 갱신하며, 메뉴바에 합계 토큰 수(또는 아이콘만)를 표시합니다.
+- 5분마다 자동 갱신하며, 메뉴바에 합계 토큰 수(또는 아이콘만)를 표시합니다. 앱은 갱신당 로컬 로그를 한 번만 집계하고, 그 결과를 먼저 표시한 뒤 계정 한도를 별도로 조회합니다.
 - 설정: 로그인 시 자동 실행, 계정 한도 자동 조회 켜기/끄기, 메뉴바에 아이콘만 표시.
 
 ## 요구 사항
@@ -48,14 +48,26 @@ python3 meter.py --7 --online     # 최근 7일 + 잔여 한도 조회
 python3 meter.py --30 --charts    # 최근 30일, 일별 데이터 포함
 ```
 
-출력 순서는 `[codex, claude, gemini]`입니다.
+출력 순서는 `[codex, claude, gemini]`입니다. 기존 명령과 JSON 형식은 유지됩니다.
+
+앱이 사용하는 분리 조회 모드도 단독으로 실행할 수 있습니다.
+
+```sh
+python3 meter.py --7 --local-snapshot  # 로컬 스냅샷만 출력
+python3 meter.py --7 --local-snapshot | python3 meter.py --quota-only --snapshot-stdin
+python3 meter.py --quota-only  # 로컬 로그를 읽지 않고 계정 한도만 조회
+```
+
+- `--local-snapshot`: 네트워크 호출 없이 로컬 집계 결과(`samples`)와 Codex의 최근 한도 기록(`codex_snapshot`, 없으면 `null`)을 객체로 출력합니다.
+- `--quota-only`: 로컬 로그를 순회하지 않고 공급자별 한도 문자열 배열만 출력합니다. `--snapshot-stdin`을 함께 지정하면 앞 단계의 JSON을 stdin으로 받아 온라인 조회 실패 시 유효한 Codex 한도 기록을 사용합니다. 온라인 결과는 로컬 토큰 합계나 일별 차트를 변경하지 않습니다.
 
 ## 테스트
 
 ```sh
 python3 -m unittest test_meter.py
 TokenBar.app/Contents/MacOS/TokenBar --test-panel    # 패널 위치 계산 검사
-TokenBar.app/Contents/MacOS/TokenBar --test-charts   # 한도 문자열 파싱 검사
+python3 meter.py --7 --charts | TokenBar.app/Contents/MacOS/TokenBar --test-charts  # 한도 문자열 파싱 검사
+TokenBar.app/Contents/MacOS/TokenBar --test-refresh  # 분리된 갱신 흐름과 실패 처리 검사
 ```
 
 ## 파일 구성
