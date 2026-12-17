@@ -40,6 +40,67 @@ struct Sample: Decodable {
         return values.isEmpty ? nil : values.reduce(0,+)
     }
 }
+// The local envelope also contains the Codex fallback snapshot. Swift does
+// not interpret it; the original JSON is sent to the quota-only process.
+struct LocalResult: Decodable {
+    let samples: [Sample]
+}
+
+func refreshedSamples(days:Int, online:Bool,
+    collect:([String],Data?) -> Data?, publishLocal:([Sample]) -> Void) -> [Sample] {
+    let decoder=JSONDecoder()
+    guard let data=collect(["--"+String(days),"--local-snapshot"],nil),
+          let local=try? decoder.decode(LocalResult.self,from:data),
+          local.samples.count==3 else {
+        publishLocal([])
+        return []
+    }
+    publishLocal(local.samples)
+    guard online else { return local.samples }
+
+    let result=collect(["--quota-only","--snapshot-stdin"],data)
+    let limits=result.flatMap { try? decoder.decode([[String]].self,from:$0) }
+    guard let limits=limits,limits.count==local.samples.count else {
+        return local.samples.map { Sample(count:$0.count,daily:$0.daily,limits:["조회 실패"]) }
+    }
+    // The online response can never replace counts or chart data.
+    return zip(local.samples,limits).map { pair in
+        Sample(count:pair.0.count,daily:pair.0.daily,limits:pair.1)
+    }
+}
+
+func collectMeter(_ arguments:[String], _ input:Data?) -> Data? {
+    let p=Process()
+    p.executableURL=URL(fileURLWithPath:"/usr/bin/python3")
+    guard let path=Bundle.main.path(forResource:"meter",ofType:"py") else {return nil}
+    p.arguments=["-I",path]+arguments
+    var env=ProcessInfo.processInfo.environment
+    env["PATH"]=NSHomeDirectory()+"/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    p.environment=env
+    let pipe=Pipe()
+    let inputPipe=input.map { _ in Pipe() }
+    if let inputPipe=inputPipe {
+        p.standardInput=inputPipe
+    } else {
+        p.standardInput=FileHandle.nullDevice
+    }
+    p.standardOutput=pipe
+    p.standardError=FileHandle.nullDevice
+    do {
+        try p.run()
+        if let input=input,let inputPipe=inputPipe {
+            // Only three small chart rows and the fallback snapshot are sent.
+            let writer=inputPipe.fileHandleForWriting
+            do { try writer.write(contentsOf:input) }
+            catch { try? writer.close(); p.waitUntilExit(); return nil }
+            try writer.close()
+        }
+        let data=pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return p.terminationStatus==0 ? data : nil
+    } catch {return nil}
+}
+
 struct Limit {
     let label: String
     let remaining: Double?
@@ -189,39 +250,21 @@ final class Meter: ObservableObject {
     func refresh() {
         version += 1
         let id=version
-        let range="--"+String(days)
+        let range=days
         let use=online
         busy=true
         updateTitle()
         DispatchQueue.global(qos:.utility).async {
-            func collect(_ live:Bool) -> [Sample] {
-                let p=Process()
-                p.executableURL=URL(fileURLWithPath:"/usr/bin/python3")
-                guard let path=Bundle.main.path(forResource:"meter",ofType:"py") else {return []}
-                p.arguments=["-I",path,range,"--charts"] + (live ? ["--online"] : [])
-                var env=ProcessInfo.processInfo.environment
-                env["PATH"]=NSHomeDirectory()+"/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-                p.environment=env
-                let pipe=Pipe()
-                p.standardOutput=pipe
-                p.standardError=FileHandle.nullDevice
-                do {
-                    try p.run()
-                    let data=pipe.fileHandleForReading.readDataToEndOfFile()
-                    p.waitUntilExit()
-                    return try JSONDecoder().decode([Sample].self,from:data)
-                } catch {return []}
+            let result=refreshedSamples(days:range,online:use,collect:collectMeter) { local in
+                DispatchQueue.main.async {
+                    guard id==self.version else {return}
+                    self.rows=local
+                    self.updateTitle()
+                }
             }
-            let local=collect(false)
             DispatchQueue.main.async {
                 guard id==self.version else {return}
-                self.rows=local
-                self.updateTitle()
-            }
-            let result=use ? collect(true) : local
-            DispatchQueue.main.async {
-                guard id==self.version else {return}
-                self.rows=result.count==3 ? result : local.map { Sample(count:$0.count,daily:$0.daily,limits:["조회 실패"]) }
+                self.rows=result
                 self.last=DateFormatter.localizedString(from:Date(),dateStyle:.none,timeStyle:.short)
                 self.busy=false
                 self.updateTitle()
@@ -439,6 +482,44 @@ struct Dashboard: View {
         let extra=model.rows.reduce(0) { sum,row in sum + (row.limits.count==1 && Limit(row.limits[0]).remaining==nil ? 0 : row.limits.count) }
         return min(225,80+CGFloat(extra)*34)
     }
+}
+if CommandLine.arguments.contains("--test-refresh") {
+    let data=Data("""
+    {"samples":[{"count":"12 토큰","daily":[12],"limits":["기록"]},
+    {"count":"기록 없음","daily":[null],"limits":["실시간 조회 꺼짐"]},
+    {"count":"7 토큰","daily":[7],"limits":["실시간 조회 꺼짐"]}],
+    "codex_snapshot":null}
+    """.utf8)
+    let quotas=Data("""
+    [["5시간  63.0% 남음"],["한도 확인 필요"],["조회 실패"]]
+    """.utf8)
+    let failurePayloads:[Data?]=[nil,Data("[]".utf8),Data("{}".utf8)]
+    for online in [false,true] {
+        for reply in [Optional(quotas)]+failurePayloads {
+            var calls=[[String]]()
+            var published=[Sample]()
+            let result=refreshedSamples(days:1,online:online,collect:{ args,input in
+                calls.append(args)
+                if args==["--1","--local-snapshot"] {precondition(input==nil); return data}
+                precondition(args==["--quota-only","--snapshot-stdin"] && input==data)
+                return reply
+            },publishLocal:{ published=$0 })
+            precondition(calls.count==(online ? 2 : 1))
+            precondition(published.count==3 && result.count==3)
+            precondition(result.map(\.count)==published.map(\.count))
+            precondition(result.map(\.daily)==published.map(\.daily))
+            let expected = !online ? published.map(\.limits) :
+                reply==quotas ? [["5시간  63.0% 남음"],["한도 확인 필요"],["조회 실패"]] :
+                Array(repeating:["조회 실패"],count:3)
+            precondition(result.map(\.limits)==expected)
+        }
+    }
+    var calls=0
+    let empty=refreshedSamples(days:7,online:true,collect:{ _,_ in calls+=1; return nil },
+        publishLocal:{ precondition($0.isEmpty) })
+    precondition(calls==1 && empty.isEmpty)
+    print("9 refresh checks passed")
+    exit(0)
 }
 if CommandLine.arguments.contains("--test-panel") {
     for screen in [NSRect(x:0,y:30,width:1440,height:830),NSRect(x:-1280,y:-400,width:1280,height:540)] {
