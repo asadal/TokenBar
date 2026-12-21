@@ -1,6 +1,6 @@
 # TokenBar
 
-Codex, Claude Code, Gemini CLI가 이 Mac에서 쓴 토큰 양과 계정별 남은 한도를 보여 주는 macOS 메뉴바 앱입니다.
+Codex, Claude Code, Antigravity (agy)가 이 Mac에서 쓴 토큰 양과 계정별 남은 한도를 보여 주는 macOS 메뉴바 앱입니다.
 
 ![TokenBar](Assets/TokenBar.png)
 
@@ -11,11 +11,12 @@ Codex, Claude Code, Gemini CLI가 이 Mac에서 쓴 토큰 양과 계정별 남�
   |---|---|
   | Codex | `~/.codex/sessions/**/*.jsonl` |
   | Claude Code | `~/.claude/projects/**/*.jsonl` |
-  | Gemini CLI | `~/.gemini/tmp/**/session-*.json*` |
+  | Antigravity (agy) | `~/.gemini/antigravity-cli/conversations/*.db` |
 - **기간 선택**: 오늘 / 최근 7일 / 최근 30일. 도구별 비율과 일별 기록 차트를 함께 보여 줍니다.
 - **잔여 한도 조회**(선택): 계정별 남은 한도(5시간·주간 등)와 재설정 시각을 보여 줍니다.
   - Codex: 설치된 `codex app-server`에 로컬 JSON-RPC로 `account/rateLimits/read`를 요청합니다. 인증 파일은 직접 읽지 않습니다.
-  - Claude / Gemini, 또는 Codex 조회 실패 시: [CodexBar](https://github.com/steipete/CodexBar) CLI(`codexbar usage`)를 사용합니다.
+  - Antigravity는 `agy usage --json`을 우선 사용합니다. 로컬 집계는 agy 1.6의 SQLite steps.metadata에 기록된 입력·출력·캐시 쓰기·읽기 토큰을 합산합니다. 이전 Gemini CLI 기록은 제외합니다.
+  - Claude 또는 Codex·Antigravity 조회 실패 시: [CodexBar](https://github.com/steipete/CodexBar) CLI(`codexbar usage`)를 사용합니다.
   - 둘 다 없으면 Codex 로그에 남은 최근 1시간 이내 한도 기록으로 대신합니다.
 - 5분마다 자동 갱신하며, 메뉴바에 합계 토큰 수(또는 아이콘만)를 표시합니다. 앱은 갱신당 로컬 로그를 한 번만 집계하고, 그 결과를 먼저 표시한 뒤 계정 한도를 별도로 조회합니다.
 - 설정: 로그인 시 자동 실행, 계정 한도 자동 조회 켜기/끄기, 메뉴바에 아이콘만 표시.
@@ -24,7 +25,7 @@ Codex, Claude Code, Gemini CLI가 이 Mac에서 쓴 토큰 양과 계정별 남�
 
 - macOS 13 이상 (`SMAppService` 사용)
 - Xcode Command Line Tools (`swiftc`, `/usr/bin/python3`)
-- 선택: `codex` CLI, CodexBar
+- 선택: `codex` CLI, `agy` CLI, CodexBar
 
 ## 빌드와 실행
 
@@ -48,7 +49,7 @@ python3 meter.py --7 --online     # 최근 7일 + 잔여 한도 조회
 python3 meter.py --30 --charts    # 최근 30일, 일별 데이터 포함
 ```
 
-출력 순서는 `[codex, claude, gemini]`입니다. 기존 명령과 JSON 형식은 유지됩니다.
+출력 순서는 `[codex, claude, antigravity]`입니다. 기존 명령과 JSON 형식은 유지됩니다.
 
 앱이 사용하는 분리 조회 모드도 단독으로 실행할 수 있습니다.
 

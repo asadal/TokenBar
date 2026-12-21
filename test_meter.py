@@ -21,25 +21,56 @@ class MeterTest(unittest.TestCase):
         x=dict(timestamp=m.start,type='assistant',message=dict(id='a',usage=dict(input_tokens=12,cache_read_input_tokens=60,cache_creation_input_tokens=10,output_tokens=3)))
         self.log(1,[x,x])
         self.assertEqual(m.local(1),'85 토큰')
-    def test_gemini(self):
-        x=dict(timestamp=m.start,type='gemini',id='a',tokens=dict(total=96))
-        self.log(2,[x,x])
+    def agy_db(self,events):
+        root=m.home/m.roots[2]
+        root.mkdir(parents=True,exist_ok=True)
+        db=m.sqlite3.connect(root/'test.db')
+        db.execute('CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY,metadata BLOB)')
+        db.execute('DELETE FROM steps')
+        def varint(n):
+            return bytes([n]) if n<128 else bytes([128+n%128])+varint(n>>7)
+        def blob(k,b): return bytes([8*k+2])+varint(len(b))+b
+        for ts,n,key in events:
+            usage=b'\x10'+varint(n)+blob(7,key)
+            raw=blob(1,b'\x08'+varint(int(ts)))+blob(9,usage)
+            db.execute('INSERT INTO steps(metadata) VALUES (?)',(raw,))
+        db.commit()
+        db.close()
+
+    def test_agy(self):
+        self.agy_db([(m.start,96,b'a')]*2+[(m.start-1,1,b'b')])
         self.assertEqual(m.local(2),'96 토큰')
-        self.log(2,[x,{'$set':{'messages':[]}}])
+        self.agy_db([])
         self.assertEqual(m.local(2),'기록 없음')
+
     def test_history(self):
         with patch.object(m,'days',7),patch.object(m,'start',m.start-6*86400):
-            self.log(2,[dict(timestamp=m.start+86400*k,type='gemini',id=str(k),tokens=dict(total=n)) for k,n in [(0,12),(2,8),(6,100)]])
+            self.agy_db([(m.start+86400*k,n,bytes([k])) for k,n in [(0,12),(2,8),(6,100)]])
             self.assertEqual(m.local(2),'120 토큰')
             self.assertEqual(m.series[2],[12,None,8,None,None,None,100])
-            self.log(2,[])
+            self.agy_db([])
             self.assertEqual(m.local(2),'기록 없음')
             self.assertEqual(m.series[2],[None]*7)
+
+    def test_agy_command_data(self):
+        buckets=[dict(name='Weekly Limit Remaining',window='weekly',remaining_fraction=0.635),
+                 dict(window='daily',remaining_fraction=0),
+                 dict(window='daily',remaining_fraction=1.1)]
+        reply=dict(command=dict(data=dict(groups=[dict(name='Gemini Models',buckets=buckets)])))
+        self.assertEqual(m.agy_limits(reply),['Gemini Models 주간  63.5% 남음','Gemini Models 일간  0.0% 남음'])
+
+    def test_agy_live(self):
+        with patch('os.access',return_value=True),patch('subprocess.run') as run:
+            run.return_value.stdout=json.dumps(dict(groups=[dict(label='Pro',buckets=[dict(remaining_percentage=0)])]))
+            self.assertEqual(m.quota(2),['Pro  0.0% 남음'])
+            self.assertEqual(run.call_args.args[0],[str(m.home/'.local/bin/agy'),'usage','--json'])
+            self.assertEqual(run.call_count,1)
+
     def test_limits(self):
         x={'usage':{'primary':{'usedPercent':37,'windowMinutes':300},'secondary':{'usedPercent':42,'resetsAt':time.time()-60}}}
         self.assertEqual(m.format_limits(x),['5시간  63.0% 남음'])
     def test_codexbar(self):
-        data=[dict(provider='gemini',usage=dict(primary=dict(usedPercent=91)))]
+        data=[dict(provider='antigravity',usage=dict(primary=dict(usedPercent=91)))]
         with patch('os.access',return_value=True),patch('subprocess.run') as run:
             run.return_value.stdout=json.dumps(data)
             self.assertEqual(m.quota(2),['기본  9.0% 남음'])
@@ -56,7 +87,7 @@ class MeterTest(unittest.TestCase):
         self.log(0,[dict(timestamp=ts,payload=dict(type='token_count',rate_limits=limit,
             info=dict(total_token_usage=dict(total_tokens=12))))])
         self.log(1,[dict(timestamp=m.now,type='assistant',message=dict(id='a',usage=dict(input_tokens=20)))])
-        self.log(2,[dict(timestamp=m.now,type='gemini',id='g',tokens=dict(total=30))])
+        self.agy_db([(m.now,30,b'g')])
 
     def test_split_refresh_traverses_each_root_once(self):
         self.fixtures()

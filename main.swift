@@ -130,9 +130,9 @@ let tokenBarGlyph: NSImage = {
     return image
 }()
 
-let names = ["Codex", "Claude Code", "Gemini CLI"]
+let names = ["Codex", "Claude Code", "Antigravity (agy)"]
 let colors: [Color] = [.teal, .orange, .blue]
-let links = ["https://chatgpt.com/codex/settings/usage","https://claude.ai/settings/usage","https://gemini.google.com/"]
+let links = ["https://chatgpt.com/codex/settings/usage","https://claude.ai/settings/usage","https://antigravity.google/"]
 func compact(_ n:Int) -> String {
     n >= 1000000 ? String(format:"%.2fM",Double(n)/1e6) :
     n >= 1000 ? String(format:"%.1fK",Double(n)/1e3) : String(n)

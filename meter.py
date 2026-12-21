@@ -1,3 +1,4 @@
+import sqlite3, contextlib, itertools
 import datetime as dt, json, os, pathlib, subprocess, time, sys
 from concurrent.futures import ThreadPoolExecutor
 home = pathlib.Path.home()
@@ -5,21 +6,53 @@ now = time.time()
 day = dt.date.today()
 days = 30 if '--30' in sys.argv else 7 if '--7' in sys.argv else 1
 start = dt.datetime.combine(day-dt.timedelta(days=days-1), dt.time.min).timestamp()
-providers = ['codex','claude','gemini']
-roots = ['.codex/sessions','.claude/projects','.gemini/tmp']
+providers = ['codex','claude','antigravity']
+roots = ['.codex/sessions','.claude/projects','.gemini/antigravity-cli/conversations']
 def stamp(s):
     if isinstance(s,(int,float)): return s
     try: return dt.datetime.fromisoformat(s.replace('Z','+00:00')).timestamp()
     except Exception: return 0
-def objects(f):
-    if f.name.endswith('.json'):
-        yield from json.load(f).get('messages',[])
-    else:
-        for line in f:
-            try: yield json.loads(line)
-            except ValueError: continue
 snapshot = []
 series = [[None]*days for _ in providers]
+# agy 1.6 Cortex step metadata. Only decode the required protobuf fields.
+def fields(b):
+    it=iter(b)
+    def integer():
+        v=0
+        for shift in range(0,70,7):
+            n=next(it)
+            v|=(n&127)<<shift
+            if n<128: return v
+        raise ValueError
+    while True:
+        try: tag=integer()
+        except StopIteration: return
+        if tag<8: raise ValueError
+        field,kind=divmod(tag,8)
+        if kind==0: value=integer()
+        else:
+            size=integer() if kind==2 else {1:8,5:4}[kind]
+            if size>len(b): raise ValueError
+            value=bytes(itertools.islice(it,size))
+            if len(value)!=size: raise ValueError
+        yield field,value
+
+def agy_events(path):
+    uri=path.as_uri()+'?mode=ro'
+    # Closed WAL databases may otherwise require creating -shm and -wal.
+    # Keep normal SQLite locking for active databases.
+    if not any(pathlib.Path(str(path)+ext).exists() for ext in ('-wal','-journal','-shm')):
+        uri+='&immutable=1'
+    with contextlib.closing(sqlite3.connect(uri,uri=True,timeout=0.3)) as db:
+        for idx,raw in db.execute('SELECT idx,metadata FROM steps WHERE metadata IS NOT NULL'):
+            meta=dict(fields(raw))
+            if 9 not in meta: continue
+            usage=dict(fields(meta[9]))
+            ts=dict(fields(meta.get(1,b''))).get(1,0)
+            total=sum(usage.get(k,0) for k in (2,3,4,5))
+            if total and start<=ts<=now:
+                yield usage.get(7) or (path,idx),ts,total
+
 def local(i):
     root = home / roots[i]
     series[i] = [None]*days
@@ -27,23 +60,22 @@ def local(i):
     seen = {}
     times = {}
     incomplete = False
-    for path in root.rglob('session-*.json*' if i==2 else '*.jsonl'):
+    for path in root.rglob('*.db' if i==2 else '*.jsonl'):
         try:
-            if path.is_symlink() or path.stat().st_mtime < start: continue
+            if path.is_symlink(): continue
+            if path.stat().st_mtime < start and (i!=2 or not pathlib.Path(str(path)+'-wal').exists()): continue
+            if i==2:
+                for key,ts,value in agy_events(path):
+                    times[key]=ts
+                    seen[key]=max(value,seen.get(key,0))
+                continue
             with path.open(encoding='utf8') as f:
                 prev = 0
-                messages = {}
-                for n,x in enumerate(objects(f)):
+                for n,line in enumerate(f):
+                    try: x=json.loads(line)
+                    except ValueError: continue
                     if not isinstance(x,dict): continue
                     key = (path,n)
-                    if i==2:
-                        changes = x.get('$set') or {}
-                        if isinstance(changes.get('messages'),list):
-                            messages = {m.get('id',j):m for j,m in enumerate(changes['messages']) if isinstance(m,dict)}
-                        if x.get('type')=='gemini':
-                            k=x.get('id',n)
-                            messages.setdefault(k,{}).update(x)
-                        continue
                     if i==0:
                         p = x.get('payload') or {}
                         if p.get('type')!='token_count': continue
@@ -67,13 +99,7 @@ def local(i):
                     if start <= stamp(x.get('timestamp')) <= now:
                         times[key] = stamp(x.get("timestamp"))
                         seen[key] = max(value,seen.get(key,0))
-                for k,m in messages.items():
-                    u = m.get('tokens') or {}
-                    if m.get('type')=='gemini' and u.get('total') is not None and start <= stamp(m.get('timestamp')) <= now:
-                        key=m.get('id') or (path,k)
-                        times[key]=stamp(m.get('timestamp'))
-                        seen[key]=u['total']
-        except (OSError,ValueError,TypeError,AttributeError):
+        except (sqlite3.Error,KeyError,RuntimeError,OverflowError,OSError,ValueError,TypeError,AttributeError):
             incomplete = True
     for key,value in seen.items():
         idx=days-1-(day-dt.date.fromtimestamp(times[key])).days
@@ -125,7 +151,47 @@ def format_limits(item):
         rows.append('%s  %.1f%% 남음%s'%(label,max(0,100-float(used)),tail))
     return rows
 
+def agy_limits(data):
+    rows=[]
+    def visit(x,label=''):
+        if isinstance(x,list):
+            for item in x: visit(item,label)
+        elif isinstance(x,dict):
+            name=x.get('label') or x.get('name') or x.get('model') or label
+            pct=x.get('remaining_percentage')
+            fraction=x.get('remaining_fraction')
+            if type(fraction) in (int,float):
+                pct=100*fraction
+                window={'weekly':'주간','daily':'일간','five_hour':'5시간'}.get(x.get('window'))
+                if window: name=' '.join(filter(None,[label,window]))
+            if type(pct) in (int,float) and 0<=pct<=100:
+                reset=stamp(x.get('reset_time'))
+                seconds=x.get('reset_in_seconds')
+                if not reset and type(seconds) in (float,int) and seconds>0:
+                    reset=time.time()+seconds
+                if reset and reset<=time.time(): return
+                tail=time.strftime(' · %m/%d %H:%M 재설정',time.localtime(reset)) if reset else ''
+                rows.append('%s  %.1f%% 남음%s'%(name or '기본',pct,tail))
+            for key in ('quotaSummary','quota_summary','groups','buckets','quotas','usage'):
+                if key in x: visit(x[key],name)
+    visit(data.get("command",{}).get("data",data) if isinstance(data,dict) and isinstance(data.get("command"),dict) else data)
+    return list(dict.fromkeys(rows))
+
+def agy_live():
+    for path in (home/'.local/bin/agy', '/opt/homebrew/bin/agy','/usr/local/bin/agy',home/'.agy/bin/agy'):
+        if os.access(path,os.X_OK):
+            result=subprocess.run([str(path),'usage','--json'],stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=30,check=True)
+            return agy_limits(json.loads(result.stdout))
+    return []
+
 def quota(i):
+    if i==2:
+        try:
+            rows=agy_live()
+            if rows: return rows
+        except (OSError,subprocess.SubprocessError,ValueError,TypeError,OverflowError):
+            pass
     if i==0:
         try:
             result=codex_live()
@@ -134,7 +200,7 @@ def quota(i):
     cli = next((p for p in ['/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI',
         str(home/'Applications/CodexBar.app/Contents/Helpers/CodexBarCLI'),
         '/opt/homebrew/bin/codexbar','/usr/local/bin/codexbar'] if os.access(p,os.X_OK)),None)
-    if not cli: return ['Codex 조회 실패 · 연결 확인' if i==0 else 'CodexBar 연결 필요']
+    if not cli: return ['Codex 조회 실패 · 연결 확인' if i==0 else 'agy 설치·로그인 확인' if i==2 else 'CodexBar 연결 필요']
     try:
         result = subprocess.run([cli,'usage','--provider',providers[i],'--format','json'],
             stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=30)
